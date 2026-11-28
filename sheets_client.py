@@ -21,7 +21,7 @@ DATE_RE = re.compile(r"^\s*(\d{2})\.(\d{2})\.(\d{4})")
 
 
 def parse_amount(s: str | None) -> int:
-    s = re.sub(r"[\s, ]", "", s or "")
+    s = re.sub(r"[\s, ]", "", s or "")
     s = s.replace("UZS", "").replace("сум", "")
     if not s or s in {"-", "—"}:
         return 0
@@ -129,13 +129,27 @@ class SheetsClient:
         return self._session
 
     def fetch_csv(self, gid: str) -> str:
+        import time
+
         url = f"https://docs.google.com/spreadsheets/d/{self.spreadsheet_id}/export?format=csv&gid={gid}"
-        r = self._authed_session().get(url, timeout=60)
-        if r.status_code != 200 or "<html" in r.text[:200].lower():
-            raise RuntimeError(
-                f"Не удалось скачать лист gid={gid} ({r.status_code}). "
-                "Проверьте доступ сервисного аккаунта к таблице.")
-        return r.content.decode("utf-8")
+        last = ""
+        for attempt in range(3):  # Google иногда отвечает 429/5xx — повторяем
+            try:
+                r = self._authed_session().get(url, timeout=60)
+            except Exception as e:  # noqa: BLE001
+                last = f"нет связи: {e}"
+                time.sleep(5 * (attempt + 1))
+                continue
+            if r.status_code == 200 and "<html" not in r.text[:200].lower():
+                return r.content.decode("utf-8")
+            last = f"код {r.status_code}"
+            if r.status_code in (429, 500, 502, 503, 504):
+                time.sleep(5 * (attempt + 1))
+                continue
+            break
+        raise RuntimeError(
+            f"Не удалось скачать лист gid={gid} ({last}). "
+            "Проверьте, что таблица открыта по ссылке или выдан доступ сервисному аккаунту.")
 
     def list_tabs(self) -> list[tuple[str, str]]:
         """[(название, gid)]: через Google API (сервисный аккаунт), иначе со страницы просмотра таблицы."""
