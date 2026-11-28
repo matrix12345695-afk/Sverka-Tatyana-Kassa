@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,43 @@ def parse_date(s: str) -> date:
     return datetime.strptime(s, "%d.%m.%Y").date()
 
 
+def _plain(html_text: str) -> str:
+    """HTML → обычный текст: запасной вариант, если Telegram не принял разметку."""
+    import html
+    import re
+
+    return html.unescape(re.sub(r"<[^>]+>", "", html_text))
+
+
+def send_chunk(url: str, chat_id: int, text: str) -> bool:
+    """Отправка одного сообщения с повторами. Возвращает True, если доставлено."""
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    for attempt in range(5):
+        try:
+            r = requests.post(url, json=payload, timeout=30)
+        except requests.RequestException as e:
+            print(f"Telegram {chat_id}: нет связи ({e})", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+            continue
+        if r.ok:
+            return True
+        if r.status_code == 429:  # слишком часто — ждём, сколько просит Telegram
+            wait = (r.json().get("parameters") or {}).get("retry_after", 5) if r.headers.get(
+                "content-type", "").startswith("application/json") else 5
+            time.sleep(min(int(wait) + 1, 60))
+            continue
+        if r.status_code == 400 and "parse" in r.text.lower() and "parse_mode" in payload:
+            # битая HTML-разметка — отправляем тем же текстом без разметки
+            payload = {"chat_id": chat_id, "text": _plain(text), "disable_web_page_preview": True}
+            continue
+        if r.status_code >= 500:
+            time.sleep(5 * (attempt + 1))
+            continue
+        print(f"Telegram {chat_id}: {r.status_code} {r.text[:200]}", file=sys.stderr)
+        return False
+    return False
+
+
 def send(parts: list[str]) -> None:
     if not settings.telegram_token or not settings.allowed_chat_ids:
         print("\n\n".join(parts))
@@ -39,13 +77,44 @@ def send(parts: list[str]) -> None:
     for cid in settings.allowed_chat_ids:
         for part in parts:
             for chunk in split_message(part):
-                r = requests.post(url, json={"chat_id": cid, "text": chunk, "parse_mode": "HTML",
-                                             "disable_web_page_preview": True}, timeout=30)
-                if not r.ok:
+                if not send_chunk(url, cid, chunk):
                     failed += 1
-                    print(f"Telegram {cid}: {r.status_code} {r.text[:200]}", file=sys.stderr)
     if failed:
         raise SystemExit(f"Не доставлено сообщений: {failed}")
+
+
+def is_permanent(ex: Exception) -> bool:
+    """Ошибки настройки — повтор не поможет (нет листа, неверный пароль и т.п.)."""
+    if isinstance(ex, (LookupError, ValueError, KeyError)):
+        return True
+    text = str(ex)
+    return any(s in text for s in ("Автовход", "не принял вход", "Нет токена", "отклонил токен", "истёк"))
+
+
+def with_retries(fn, attempts: int = 3, delays=(30, 90)):
+    """Временные сбои (Billz/Google/сеть) повторяем: через 30 с, потом через 90 с."""
+    for i in range(attempts):
+        try:
+            return fn()
+        except Exception as ex:  # noqa: BLE001
+            if is_permanent(ex) or i == attempts - 1:
+                raise
+            print(f"Попытка {i + 1} не удалась: {type(ex).__name__}: {ex}. Повтор…", file=sys.stderr)
+            time.sleep(delays[min(i, len(delays) - 1)])
+
+
+def next_month_sheet_warning(service: "Service", today: date) -> str:
+    """С 25-го числа проверяем, что лист следующего месяца уже создан."""
+    if today.day < 25:
+        return ""
+    y, m = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+    try:
+        service.resolve_tab(y, m)
+        return ""
+    except LookupError as e:
+        return f"📄 Заранее: {e}"
+    except Exception:  # noqa: BLE001 — проверка не должна мешать отчёту
+        return ""
 
 
 def token_warning() -> str:
@@ -116,18 +185,30 @@ def main() -> None:
     for kind, s, e in jobs:
         try:
             if kind == "daily":
-                mtd = service.run(s.replace(day=1), s)
+                mtd = with_retries(lambda: service.run(s.replace(day=1), s))
                 parts += rep.daily(slice_result(mtd, s, s), mtd)
             else:
-                res = service.run(s, e)
+                res = with_retries(lambda: service.run(s, e))
                 parts += {"month": rep.monthly, "period": rep.period}.get(kind, lambda r: rep.spot(r, a.n))(res)
         except Exception as ex:  # молчание = «всё хорошо», поэтому об ошибке сообщаем
             errors += 1
             parts.append(f"⚠️ Не удалось сделать сверку ({s:%d.%m}–{e:%d.%m}): {type(ex).__name__}: {ex}")
+    if any(k == "daily" for k, _, _ in jobs):
+        warn_sheet = next_month_sheet_warning(service, jobs[0][1])
+        if warn_sheet:
+            parts.append(warn_sheet)
     send(parts)
     if errors:
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as ex:  # непредвиденный сбой до отправки отчёта — всё равно сообщаем
+        try:
+            send([f"⚠️ Сверка упала с непредвиденной ошибкой: {type(ex).__name__}: {ex}"])
+        finally:
+            raise
