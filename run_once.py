@@ -75,18 +75,21 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=5)
     a = ap.parse_args()
 
-    today = datetime.now(TZ).date()
+    now = datetime.now(TZ)
+    today = now.date()
     service = Service(settings)
     rep = Reporter(settings.spreadsheet_id, settings.billz_subdomain or "app")
     jobs: list[tuple[str, date, date]] = []
 
     if a.kind == "auto":
-        jobs.append(("daily", today, today))
-        if today.day == 1:
-            prev = today - timedelta(days=1)
+        # запуск после полуночи (например, расписание GitHub опоздало) — сверяем прошедший день, а не новый пустой
+        day = today - timedelta(days=1) if now.hour < 12 else today
+        jobs.append(("daily", day, day))
+        if day.day == 1:
+            prev = day - timedelta(days=1)
             jobs.append(("month", prev.replace(day=1), prev))
-        if today.weekday() == 0:
-            jobs.append(("spot", today - timedelta(days=7), today - timedelta(days=1)))
+        if day.weekday() == 0:
+            jobs.append(("spot", day - timedelta(days=7), day - timedelta(days=1)))
     elif a.kind == "daily":
         d = parse_date(a.day) if a.day else today
         jobs.append(("daily", d, d))
@@ -100,8 +103,10 @@ def main() -> None:
         jobs.append(("month", s, min(e, today)))
     elif a.kind == "period":
         jobs.append(("period", parse_date(a.start), parse_date(a.end)))
-    else:
-        jobs.append(("spot", today.replace(day=1), today))
+    else:  # spot: по умолчанию с начала месяца, или заданный период (выборка за неделю по понедельникам)
+        s = parse_date(a.start) if a.start else today.replace(day=1)
+        e = parse_date(a.end) if a.end else today
+        jobs.append(("spot", s, e))
 
     parts: list[str] = []
     warn = token_warning()
