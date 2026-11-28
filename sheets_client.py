@@ -21,7 +21,7 @@ DATE_RE = re.compile(r"^\s*(\d{2})\.(\d{2})\.(\d{4})")
 
 
 def parse_amount(s: str | None) -> int:
-    s = re.sub(r"[\s, ]", "", s or "")
+    s = re.sub(r"[\s, ]", "", s or "")
     s = s.replace("UZS", "").replace("сум", "")
     if not s or s in {"-", "—"}:
         return 0
@@ -138,37 +138,63 @@ class SheetsClient:
         return r.content.decode("utf-8")
 
     def list_tabs(self) -> list[tuple[str, str]]:
-        """[(название, gid)] — только при наличии сервисного аккаунта."""
+        """[(название, gid)]: через Google API (сервисный аккаунт), иначе со страницы просмотра таблицы."""
         url = f"https://sheets.googleapis.com/v4/spreadsheets/{self.spreadsheet_id}?fields=sheets.properties"
-        r = self._authed_session().get(url, timeout=60)
+        try:
+            r = self._authed_session().get(url, timeout=60)
+            if r.status_code == 200:
+                return [(s["properties"]["title"], str(s["properties"]["sheetId"]))
+                        for s in r.json().get("sheets", [])]
+        except Exception:  # noqa: BLE001 — переходим к запасному способу
+            pass
+        html_url = f"https://docs.google.com/spreadsheets/d/{self.spreadsheet_id}/htmlview"
+        r = self._authed_session().get(html_url, timeout=60)
         if r.status_code != 200:
             return []
-        return [(s["properties"]["title"], str(s["properties"]["sheetId"])) for s in r.json().get("sheets", [])]
+        return parse_htmlview_tabs(r.text)
+
+
+def parse_htmlview_tabs(html: str) -> list[tuple[str, str]]:
+    """Листы со страницы htmlview.
+
+    Google перечисляет их в скрипте: items.push({name: "Название", pageUrl: "...", gid: "123", ...});
+    в старой разметке — <li id="sheet-button-GID"><a>Название</a></li>.
+    """
+    import html as _html
+    import json as _json
+
+    out = []
+    for raw, gid in re.findall(r'items\.push\(\{name:\s*"((?:[^"\\]|\\.)*)",[^}]*?gid:\s*"(\d+)"', html):
+        try:
+            name = _json.loads(f'"{raw}"')  # снимаем экранирование \uXXXX
+        except ValueError:
+            name = raw
+        out.append((clean(name), gid))
+    if not out:
+        for gid, title in re.findall(r'id="sheet-button-(\d+)"[^>]*>\s*<a[^>]*>([^<]+)</a>', html):
+            out.append((clean(_html.unescape(title)), gid))
+    return out
 
 
 MONTHS_RU = ["январ", "феврал", "март", "апрел", "ма", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
 
 
 def guess_tab(tabs: list[tuple[str, str]], year: int, month: int) -> tuple[str, str] | None:
-    """Ищет лист «Касса <месяц> [год]». Лист с нужным годом в названии — приоритетнее."""
+    """Ищет лист «Касса <месяц> <год>».
+
+    Год в названии обязателен: листы без года («Касса Декабрь») — прошлогодние,
+    и сверка с ними дала бы ложные расхождения.
+    """
     stem = MONTHS_RU[month - 1]
-    cands = []
     for title, gid in tabs:
         low = title.lower()
-        if "касса" not in low:
+        if "касса" not in low or str(year) not in re.findall(r"20\d\d", low):
             continue
         words = re.findall(r"[а-яё]+", low)
         if month == 5:
             ok = "мая" in words or "май" in words
         else:
             ok = any(w.startswith(stem) for w in words)
-        if not ok:
-            continue
-        years = re.findall(r"20\d\d", low)
-        if years and str(year) not in years:
-            continue
-        cands.append((0 if years else 1, title, gid))
-    if not cands:
-        return None
-    cands.sort()
-    return cands[0][1], cands[0][2]
+        if ok:
+            return title, gid
+    return None
