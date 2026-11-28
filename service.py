@@ -42,9 +42,11 @@ class Service:
             return tab["gid"], tab.get("title", key)
         found = guess_tab(self.sheets.list_tabs(), y, m)
         if not found:
+            names = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август",
+                     "сентябрь", "октябрь", "ноябрь", "декабрь"]
             raise LookupError(
-                f"Не найден лист кассы за {m:02d}.{y}. Добавьте его командой "
-                f"/sheet {m:02d}.{y} <gid> (gid — число после #gid= в адресе листа).")
+                f"В таблице нет листа «Касса {names[m - 1].capitalize()} {y}». Создайте лист с таким "
+                f"названием (год обязателен — листы без года считаются прошлогодними).")
         title, gid = found
         cfg.setdefault("sheet_tabs", {})[key] = {"gid": gid, "title": title}
         save_config(cfg)
