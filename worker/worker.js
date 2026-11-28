@@ -43,6 +43,13 @@ const HELP_TEXT =
   "Каждый день в 21:00 отчёт приходит сам.";
 
 export default {
+  // Расписание Cloudflare (Settings → Trigger events → Cron):
+  //   «0 16 * * *»  = 21:00 Ташкент — запуск вечерней сверки (дата передаётся явно);
+  //   «40 16 * * *» = 21:40 Ташкент — сторож: проверяет, что сверка действительно прошла.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(event.cron === WATCHDOG_CRON ? runWatchdog(env) : runDailySchedule(env));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
 
@@ -87,6 +94,129 @@ export default {
   },
 };
 
+/** Что запускать в 21:00: дневной отчёт; 1-го — ещё и прошлый месяц; в понедельник — выборка за прошлую неделю. */
+export function scheduledJobs(today) {
+  const fmt = (d) => `${pad(d.getUTCDate())}.${pad(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+  const day = (n) => new Date(today.getTime() + n * 86400000);
+  const jobs = [{ kind: "daily", day: fmt(today) }];
+  if (today.getUTCDate() === 1) {
+    const prev = day(-1);
+    jobs.push({ kind: "month", month: `${pad(prev.getUTCMonth() + 1)}.${prev.getUTCFullYear()}` });
+  }
+  if (today.getUTCDay() === 1) {
+    jobs.push({ kind: "spot", start: fmt(day(-7)), end: fmt(day(-1)) });
+  }
+  return jobs;
+}
+
+const WATCHDOG_CRON = "40 16 * * *";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function notifyAdmins(env, text) {
+  const ids = String(env.ALLOWED_CHAT_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  for (const id of ids) {
+    // повторяем, если Telegram временно недоступен
+    for (let i = 0; i < 3; i++) {
+      const r = await send(env, id, text);
+      if (r && r.ok) break;
+      await sleep(3000 * (i + 1));
+    }
+  }
+}
+
+/** Запуск с повторами: GitHub иногда отвечает 5xx или временно недоступен. */
+async function dispatchWithRetry(env, inputs, tries = 4) {
+  let res = { ok: false, status: 0, text: "" };
+  for (let i = 0; i < tries; i++) {
+    try {
+      res = await dispatch(env, inputs);
+    } catch (e) {
+      res = { ok: false, status: 0, text: String(e) };
+    }
+    // 401/403/404/422 — ошибка настройки, повтор не поможет
+    if (res.ok || [401, 403, 404, 422].includes(res.status)) return res;
+    await sleep([5000, 20000, 60000][i] || 60000);
+  }
+  return res;
+}
+
+async function runDailySchedule(env) {
+  const jobs = scheduledJobs(nowLocal(env));
+  const failed = [];
+  let expires = "";
+  for (const inputs of jobs) {
+    const res = await dispatchWithRetry(env, inputs);
+    if (res.expires) expires = res.expires;
+    if (!res.ok) failed.push(`${inputs.kind}: ${res.status} ${res.text.slice(0, 150)}`);
+  }
+  if (failed.length) {
+    // молчание = «всё хорошо», поэтому о сбое запуска сообщаем админам
+    await notifyAdmins(env, `⚠️ Не удалось запустить вечернюю сверку:\n${failed.join("\n")}\n` +
+      "Если код 401 — истёк ключ GitHub (GITHUB_TOKEN в Cloudflare). Сторож повторит попытку в 21:40.");
+  }
+  // заранее предупреждаем, что ключ GitHub скоро истечёт
+  const warn = tokenExpiryWarning(expires, new Date());
+  if (warn) await notifyAdmins(env, warn);
+}
+
+/** Заголовок GitHub «github-authentication-token-expiration: 2027-11-28 05:00:00 UTC» → предупреждение за 14 дней. */
+export function tokenExpiryWarning(expires, now) {
+  if (!expires) return "";
+  const t = Date.parse(expires.replace(" UTC", "Z").replace(" ", "T"));
+  if (!t) return "";
+  const days = Math.floor((t - now.getTime()) / 86400000);
+  if (days > 14) return "";
+  return `🔑 Ключ GitHub для кнопок и расписания истекает через ${Math.max(days, 0)} дн. ` +
+    "Перевыпустите его: github.com/settings/personal-access-tokens → kassa-bot-worker → Regenerate, " +
+    "и обновите секрет GITHUB_TOKEN в Cloudflare (Worker kassa-bot → Settings → Variables and Secrets).";
+}
+
+/** Сторож в 21:40: проверяет, что сегодняшние запуски дошли до конца; если запуска нет — перезапускает. */
+async function runWatchdog(env) {
+  const today = nowLocal(env);
+  const expected = scheduledJobs(today).length;
+  const since = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 15, 55))
+    .toISOString().slice(0, 19) + "Z"; // 20:55 Ташкент
+  const wf = env.WORKFLOW_FILE || "sverka.yml";
+  let runs = null;
+  for (let i = 0; i < 3 && !runs; i++) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${wf}/runs` +
+        `?event=workflow_dispatch&per_page=30&created=%3E%3D${since}`, { headers: ghHeaders(env) });
+      if (r.ok) runs = (await r.json()).workflow_runs || [];
+    } catch (e) { /* повторим */ }
+    if (!runs) await sleep(10000);
+  }
+  const link = `https://github.com/${env.GITHUB_REPO}/actions`;
+  if (!runs) {
+    return notifyAdmins(env, `⚠️ Сторож не смог проверить вечернюю сверку (GitHub недоступен). Проверьте: ${link}`);
+  }
+  const ok = runs.filter((r) => r.conclusion === "success").length;
+  const running = runs.filter((r) => r.status !== "completed").length;
+  const failed = runs.filter((r) => r.status === "completed" && r.conclusion !== "success").length;
+  if (ok >= expected || running > 0) return; // всё прошло или ещё идёт
+  if (runs.length === 0) {
+    // запуска не было вовсе — запускаем ещё раз
+    const res = await dispatchWithRetry(env, scheduledJobs(today)[0]);
+    return notifyAdmins(env, res.ok
+      ? "⚠️ Вечерняя сверка в 21:00 не запустилась — сторож запустил её повторно, отчёт придёт через минуту."
+      : `⚠️ Вечерняя сверка не запустилась, повторный запуск тоже не удался (${res.status}). Проверьте: ${link}`);
+  }
+  if (failed > 0) {
+    return notifyAdmins(env, `⚠️ Вечерняя сверка завершилась с ошибкой (${failed} из ${runs.length}). ` +
+      `Подробности — в сообщении бота выше; если его нет, откройте: ${link}`);
+  }
+}
+
+function ghHeaders(env) {
+  return {
+    Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "kassa-bot-worker",
+  };
+}
+
 async function handleUpdate(update, env) {
   const msg = update && update.message;
   if (!msg || !msg.chat || typeof msg.text !== "string") return;
@@ -114,7 +244,7 @@ async function handleUpdate(update, env) {
     return send(env, chatId, "Не понял. Нажмите кнопку внизу или напишите дату, например 23.10.2026.", KEYBOARD);
   }
 
-  const res = await dispatch(env, job.inputs);
+  const res = await dispatchWithRetry(env, job.inputs, 2);
   if (res.ok) {
     return send(env, chatId, `⏳ Запустил: ${job.title}. Отчёт придёт примерно через минуту.`, KEYBOARD);
   }
@@ -179,25 +309,28 @@ async function dispatch(env, inputs) {
   const wf = env.WORKFLOW_FILE || "sverka.yml";
   const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${wf}/dispatches`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "kassa-bot-worker",
-      "Content-Type": "application/json",
-    },
+    headers: { ...ghHeaders(env), "Content-Type": "application/json" },
     body: JSON.stringify({ ref: "main", inputs }),
   });
-  return { ok: r.status === 204, status: r.status, text: r.ok ? "" : await r.text() };
+  return {
+    ok: r.status === 204,
+    status: r.status,
+    text: r.ok ? "" : await r.text(),
+    expires: r.headers.get("github-authentication-token-expiration") || "",
+  };
 }
 
 async function tg(env, method, body) {
-  const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return r.json().catch(() => ({ ok: false }));
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return await r.json().catch(() => ({ ok: false }));
+  } catch (e) {
+    return { ok: false, description: String(e) }; // сеть недоступна — не роняем воркер
+  }
 }
 
 function send(env, chatId, text, replyMarkup) {
