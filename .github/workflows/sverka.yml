@@ -32,14 +32,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Установить зависимости
-        run: pip install "requests>=2.31" "google-auth>=2.29" "tzdata>=2024.1"
+        # точные версии: обновление библиотек не сломает бота; --retries — на случай сбоя сети
+        run: pip install --retries 5 --timeout 30 "requests==2.32.3" "google-auth==2.35.0" "tzdata==2024.2"
 
       - name: Подготовить файлы настроек из секретов
         env:
